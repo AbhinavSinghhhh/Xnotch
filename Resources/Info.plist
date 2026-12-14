@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>XNotch</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.xnotch.XNotch</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>XNotch</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>210</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>XNotch accesses the camera only when you start Mirror. The preview stays on this Mac and frames are not saved.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>XNotch reads upcoming calendar events only after you enable Calendar. Events stay on this Mac.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>XNotch controls playback in Music only after you connect from the Media tab.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>XNotch requests one approximate location only when you choose Use approximate location for weather. Coordinates are rounded and stay local until you manually refresh weather.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>XNotch reads incomplete reminders only after you enable Reminders. XNotch never edits or completes them.</string>
+</dict>
+</plist>

@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+.DS_Store
+dist/XNotch-0.1.0.dmg
