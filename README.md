@@ -2,6 +2,8 @@
 
 XNotch is a privacy-first macOS utility for turning the notch into a genuinely useful control surface. Version 3.0 builds on the 2.1 milestone with hardware notch-aware geometry, a more reliable hover engine, multi-display selection, responsive notch chrome, auto-checking opt-in Apple Music and Spotify controls, and automatic 20-minute weather updates.
 
+For app download this dist/XNotch-3.0.0.dmg
+
 ## Screenshots
 
 <p align="center">
