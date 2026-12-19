@@ -6,19 +6,16 @@ struct WeatherView: View {
     @AppStorage("weather.enabled") private var weatherEnabled = false
     @AppStorage("weather.latitude") private var latitude = ""
     @AppStorage("weather.longitude") private var longitude = ""
-    @AppStorage("privacy.weather.lastRequest") private var lastRequest = 0.0
-    @AppStorage("privacy.weather.status") private var savedStatus = "Never requested"
 
-    @State private var cachedWeather: WeatherCache?
-    @State private var statusText = "No request made"
-    @State private var errorText: String?
-    @State private var isLoading = false
+    @ObservedObject private var weather = WeatherStore.shared
 
     var body: some View {
         Form {
             Section("Local weather") {
                 Toggle("Enable weather", isOn: $weatherEnabled)
-                Text("Weather is off until you enable it. XNotch will only contact Open-Meteo when you press Refresh.")
+                Toggle("Auto-update every 20 minutes", isOn: $weather.autoRefreshEnabled)
+                    .disabled(!weatherEnabled)
+                Text("While weather is enabled and Local-only mode is off, XNotch checks Open-Meteo every 20 minutes. Turn this off to use manual Refresh only.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -35,16 +32,16 @@ struct WeatherView: View {
                     .foregroundStyle(.secondary)
 
                 Button {
-                    Task { await refreshWeather() }
+                    Task { await weather.refresh() }
                 } label: {
-                    if isLoading {
+                    if weather.isLoading {
                         ProgressView().controlSize(.small)
                         Text("Updating…")
                     } else {
                         Label("Refresh weather", systemImage: "arrow.clockwise")
                     }
                 }
-                .disabled(!weatherEnabled || localOnly || isLoading)
+                .disabled(!weatherEnabled || localOnly || weather.isLoading)
 
                 if localOnly {
                     Label("Local-only mode is on. Turn it off in Privacy before making a weather request.", systemImage: "network.slash")
@@ -54,7 +51,7 @@ struct WeatherView: View {
             }
 
             Section("Current conditions") {
-                if let cachedWeather {
+                if let cachedWeather = weather.cache {
                     HStack(spacing: 16) {
                         Image(systemName: symbol(for: cachedWeather.weather.conditionCode))
                             .font(.system(size: 34))
@@ -82,26 +79,32 @@ struct WeatherView: View {
                         "Coordinates",
                         value: "\(cachedWeather.weather.coordinates.latitude), \(cachedWeather.weather.coordinates.longitude)"
                     )
+                    if let nextRefresh = weather.nextAutomaticRefresh {
+                        LabeledContent(
+                            "Next automatic update",
+                            value: nextRefresh.formatted(date: .omitted, time: .shortened)
+                        )
+                    }
                 } else {
                     ContentUnavailableView(
                         "No weather saved",
                         systemImage: "cloud",
-                        description: Text("Enable weather and request a forecast to see it here.")
+                        description: Text("Enable weather and set coordinates; automatic updates or Refresh will fetch a forecast.")
                     )
                     .frame(maxWidth: .infinity)
                 }
             }
 
             Section("Request status") {
-                Text(statusText)
-                    .foregroundStyle(errorText == nil ? Color.secondary : Color.orange)
-                if let errorText {
+                Text(weather.status)
+                    .foregroundStyle(weather.errorMessage == nil ? Color.secondary : Color.orange)
+                if let errorText = weather.errorMessage {
                     Text(errorText)
                         .font(.callout)
                         .foregroundStyle(.orange)
                         .textSelection(.enabled)
                 }
-                Text("A manual refresh sends your selected coordinates to Open-Meteo for current conditions, a five-day forecast, and air-quality details. Cached results stay on this Mac for 30 minutes.")
+                Text("Requests send your selected coordinates to Open-Meteo for current conditions, a five-day forecast, and air-quality details. Cached results stay on this Mac for 30 minutes. Automatic updates run only while XNotch is open.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -109,58 +112,6 @@ struct WeatherView: View {
         .formStyle(.grouped)
         .navigationTitle("Weather")
         .padding(.horizontal, 18)
-        .task {
-            loadCache()
-            statusText = savedStatus
-        }
-    }
-
-    @MainActor
-    private func refreshWeather() async {
-        guard weatherEnabled, !localOnly else { return }
-        guard let latitudeValue = Double(latitude), let longitudeValue = Double(longitude) else {
-            errorText = WeatherError.invalidCoordinates.localizedDescription
-            return
-        }
-
-        let coordinates: WeatherCoordinates
-        do {
-            coordinates = try WeatherCoordinates(latitude: latitudeValue, longitude: longitudeValue)
-        } catch {
-            errorText = error.localizedDescription
-            return
-        }
-
-        isLoading = true
-        errorText = nil
-        statusText = "Requesting Open-Meteo…"
-        lastRequest = Date.now.timeIntervalSince1970
-        savedStatus = statusText
-        defer { isLoading = false }
-
-        do {
-            let client: any WeatherClient = OpenMeteoWeatherClient()
-            let weather = try await client.currentWeather(at: coordinates)
-            let cache = WeatherCache(weather: weather)
-            let data = try JSONEncoder().encode(cache)
-            UserDefaults.standard.set(data, forKey: "weather.cache")
-            cachedWeather = cache
-            statusText = "Updated from Open-Meteo"
-            savedStatus = statusText
-        } catch {
-            statusText = "Weather request failed"
-            savedStatus = statusText
-            errorText = error.localizedDescription
-        }
-    }
-
-    private func loadCache() {
-        guard let data = UserDefaults.standard.data(forKey: "weather.cache") else { return }
-        do {
-            cachedWeather = try JSONDecoder().decode(WeatherCache.self, from: data)
-        } catch {
-            errorText = "The saved weather cache could not be read: \(error.localizedDescription)"
-        }
     }
 
     private func symbol(for code: Int) -> String {

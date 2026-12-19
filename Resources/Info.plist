@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.1.0</string>
+	<string>3.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>210</string>
+	<string>300</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -31,9 +31,9 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>XNotch controls playback in Music only after you connect from the Media tab.</string>
+	<string>XNotch reads track details and controls playback in Music or Spotify after you connect to that player from the Media tab. Playback is then checked automatically while XNotch is open.</string>
 	<key>NSLocationUsageDescription</key>
-	<string>XNotch requests one approximate location only when you choose Use approximate location for weather. Coordinates are rounded and stay local until you manually refresh weather.</string>
+	<string>XNotch requests one approximate location only when you choose Use approximate location for weather. Coordinates are rounded and stay local; they are sent to Open-Meteo only when weather is enabled and updates are allowed.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>XNotch reads incomplete reminders only after you enable Reminders. XNotch never edits or completes them.</string>
 </dict>

@@ -13,6 +13,7 @@ private enum IslandPage: String, CaseIterable, Identifiable {
     case weather
     case timer
     case today
+    case notes
 
     var id: String { rawValue }
 
@@ -24,6 +25,7 @@ private enum IslandPage: String, CaseIterable, Identifiable {
         case .weather: "Weather"
         case .timer: "Timer"
         case .today: "Today"
+        case .notes: "Notes"
         }
     }
 
@@ -35,6 +37,7 @@ private enum IslandPage: String, CaseIterable, Identifiable {
         case .weather: "cloud.sun"
         case .timer: "timer"
         case .today: "calendar"
+        case .notes: "note.text"
         }
     }
 }
@@ -50,9 +53,9 @@ struct IslandSurfaceView: View {
     let onHide: () -> Void
 
     @StateObject private var audio = AudioOutputController()
-    @StateObject private var music = MusicMediaController()
+    @ObservedObject var music: MusicMediaController
     @StateObject private var network = IslandNetworkStatus()
-    @StateObject private var weather = IslandWeatherStatus()
+    @ObservedObject private var weather = WeatherStore.shared
     @StateObject private var location = ApproximateWeatherLocation()
     @State private var page: IslandPage = .media
     @State private var batteryStatus: BatteryStatus?
@@ -72,6 +75,10 @@ struct IslandSurfaceView: View {
     @AppStorage("surface.cornerRadius") private var cornerRadius = 28.0
     @AppStorage("surface.glassIntensity") private var glassIntensity = 0.65
     @AppStorage("surface.reducedMotion") private var reduceMotion = false
+    @AppStorage("notes.text") private var noteText = ""
+    @State private var noteCopyStatus: String?
+
+    private let notesCharacterLimit = 20_000
 
     private var preset: ThemePreset {
         ThemePreset(rawValue: presetRawValue) ?? .native
@@ -79,6 +86,11 @@ struct IslandSurfaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if panel.attachedToTopEdge {
+                notchWingBand
+                    .frame(height: panel.topEdgeInset)
+            }
+
             header
 
             if panel.isDashboardOpen {
@@ -93,6 +105,7 @@ struct IslandSurfaceView: View {
                         case .weather: weatherPage
                         case .timer: timerPage
                         case .today: todayPage
+                        case .notes: notesPage
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -102,17 +115,16 @@ struct IslandSurfaceView: View {
                 .scrollIndicators(.visible)
             }
         }
-        .padding(panel.isDashboardOpen ? 12 : 8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background {
-            RoundedRectangle(cornerRadius: panel.isDashboardOpen ? 24 : cornerRadius)
+            islandShape
                 .fill(Color.black.opacity(opacity))
                 .overlay {
-                    RoundedRectangle(cornerRadius: panel.isDashboardOpen ? 24 : cornerRadius)
+                    islandShape
                         .fill(.ultraThinMaterial.opacity(glassIntensity * 0.18))
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: panel.isDashboardOpen ? 24 : cornerRadius)
+                    islandShape
                         .strokeBorder(
                             isDropTargeted
                                 ? Color(hex: preset.accentHex)
@@ -157,6 +169,20 @@ struct IslandSurfaceView: View {
                 network.start()
             }
         }
+        .onChange(of: location.isRequesting) { _, isRequesting in
+            if isRequesting {
+                panel.suspendHoverCollapse()
+            } else {
+                panel.resumeHoverCollapse()
+            }
+        }
+        .onChange(of: music.isBusy) { _, isBusy in
+            if isBusy {
+                panel.suspendHoverCollapse()
+            } else {
+                panel.resumeHoverCollapse()
+            }
+        }
         .onChange(of: page) { _, newPage in
             if (newPage == .today || newPage == .weather) && panel.isDashboardOpen && panel.isVisible {
                 network.start()
@@ -172,17 +198,6 @@ struct IslandSurfaceView: View {
                 network.stop()
             } else if panel.isDashboardOpen && (page == .today || page == .weather) {
                 network.start()
-            }
-        }
-        .task(id: page == .media && panel.isDashboardOpen && panel.isVisible && music.isConnected) {
-            guard page == .media, panel.isDashboardOpen, panel.isVisible, music.isConnected else { return }
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .seconds(4))
-                } catch {
-                    return
-                }
-                music.refresh()
             }
         }
         .onDisappear {
@@ -214,124 +229,233 @@ struct IslandSurfaceView: View {
         }
     }
 
-    private var header: some View {
-        HStack(spacing: panel.isDashboardOpen ? 4 : 6) {
-            Image(systemName: "sparkle")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Color(hex: preset.accentHex))
-                .frame(width: 26)
-                .accessibilityLabel("XNotch")
+    // MARK: - Notch chrome
 
-            Spacer(minLength: 12)
+    private var islandShape: IslandSurfaceShape {
+        if panel.attachedToTopEdge {
+            let bottomRadius = panel.isDashboardOpen
+                ? 24.0
+                : min(max(cornerRadius, 12), max(12, panel.panelContentHeight * 0.42))
+            return IslandSurfaceShape(
+                attachedToTopEdge: true,
+                topRadius: 0,
+                bottomRadius: bottomRadius
+            )
+        }
+        let radius = panel.isDashboardOpen ? 24.0 : cornerRadius
+        return IslandSurfaceShape(
+            attachedToTopEdge: false,
+            topRadius: radius,
+            bottomRadius: radius
+        )
+    }
 
-            Button {
-                openMirror()
-            } label: {
-                Image(systemName: camera.isActive ? "video.fill" : "video")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .tint(Color(hex: preset.accentHex))
-            .accessibilityLabel(camera.isActive ? "Show Mirror" : "Mirror")
-            .help(camera.isActive ? "Show Mirror preview" : "Open Mirror preview")
-            .disabled(camera.isStarting)
+    /// Controls that live on either side of the physical camera housing.
+    @ViewBuilder
+    private var notchWingBand: some View {
+        if panel.usesWingChrome {
+            HStack(spacing: 0) {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkle")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(Color(hex: preset.accentHex))
+                        .accessibilityHidden(true)
+                    if panel.wingWidth >= 82 {
+                        Text("XNotch")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.leading, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .clipped()
 
-            Button(action: captureScreenshot) {
-                if isCapturingScreenshot {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(width: 16, height: 16)
-                } else if music.isConnected || panel.isDashboardOpen {
-                    Image(systemName: "camera.viewfinder")
-                        .frame(width: 16, height: 16)
-                } else {
-                    Label("Screenshot", systemImage: "camera.viewfinder")
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(isCapturingScreenshot)
-            .accessibilityLabel(isCapturingScreenshot ? "Capturing screenshot" : "Take Screenshot")
-            .help(screenshotStatus ?? "Save to Desktop and add to Files and Screenshots shelves")
+                Color.clear
+                    .frame(width: panel.notchWidth)
 
-            if music.isConnected {
-                if let track = music.nowPlaying {
-                    Text(track.title)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                        .frame(maxWidth: panel.isDashboardOpen ? 64 : 120, alignment: .trailing)
-                        .help("\(track.title) · \(track.artist)")
-                } else {
-                    Text("Music")
-                        .font(.caption.weight(.medium))
-                }
-                Button("Previous track", systemImage: "backward.end.fill") {
-                    music.previousTrack()
-                }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.plain)
-                .disabled(music.isBusy)
-                Button(music.nowPlaying?.isPlaying == true ? "Pause" : "Play", systemImage: music.nowPlaying?.isPlaying == true ? "pause.fill" : "play.fill") {
-                    music.togglePlayback()
-                }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.plain)
-                .disabled(music.isBusy)
-                Button("Next track", systemImage: "forward.end.fill") {
-                    music.nextTrack()
-                }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.plain)
-                .disabled(music.isBusy)
-            } else {
-                Button {
-                    page = .media
-                    if !panel.isDashboardOpen {
+                HStack(spacing: 2) {
+                    headerIconButton(
+                        title: panel.isDashboardOpen ? "Collapse controls" : "Open controls",
+                        symbol: panel.isDashboardOpen ? "chevron.up" : "chevron.down"
+                    ) {
                         panel.toggleDashboard()
                     }
-                } label: {
-                    if panel.isDashboardOpen {
+                    closeButton
+                }
+                .padding(.trailing, 6)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        } else {
+            Color.clear
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var headerHeight: CGFloat {
+        if panel.isDashboardOpen {
+            return panel.attachedToTopEdge ? 48 : 52
+        }
+        return max(44, panel.panelContentHeight - panel.topEdgeInset)
+    }
+
+    private var usesCondensedHeader: Bool {
+        panel.panelContentWidth < 335
+    }
+
+    private var header: some View {
+        HStack(spacing: panel.usesWingChrome ? 5 : 4) {
+            if !panel.usesWingChrome {
+                Image(systemName: "sparkle")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Color(hex: preset.accentHex))
+                    .frame(width: 24)
+                    .accessibilityLabel("XNotch")
+                Spacer(minLength: 4)
+            }
+
+            headerIconButton(
+                title: camera.isActive ? "Show Mirror" : "Mirror",
+                symbol: camera.isActive ? "video.fill" : "video",
+                isActive: camera.isActive,
+                disabled: camera.isStarting
+            ) {
+                openMirror()
+            }
+
+            screenshotHeaderButton
+
+            if panel.usesWingChrome {
+                Spacer(minLength: 4)
+            }
+
+            musicHeaderControls
+
+            if !panel.usesWingChrome {
+                headerIconButton(
+                    title: panel.isDashboardOpen ? "Collapse controls" : "Open controls",
+                    symbol: panel.isDashboardOpen ? "chevron.up" : "chevron.down"
+                ) {
+                    panel.toggleDashboard()
+                }
+                closeButton
+            }
+        }
+        .padding(.horizontal, panel.attachedToTopEdge ? 10 : 9)
+        .frame(height: headerHeight, alignment: .center)
+    }
+
+    private var closeButton: some View {
+        headerIconButton(title: "Hide floating island", symbol: "xmark") {
+            clipboardText = nil
+            onHide()
+        }
+    }
+
+    private var screenshotHeaderButton: some View {
+        Button(action: captureScreenshot) {
+            Group {
+                if isCapturingScreenshot {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                } else {
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+            }
+            .frame(width: 26, height: 26)
+            .foregroundStyle(.white.opacity(0.88))
+            .background(Color.white.opacity(0.085), in: Circle())
+            .contentShape(Circle())
+            .opacity(isCapturingScreenshot ? 0.65 : 1)
+        }
+        .buttonStyle(IslandPressButtonStyle())
+        .disabled(isCapturingScreenshot)
+        .accessibilityLabel(isCapturingScreenshot ? "Capturing screenshot" : "Take Screenshot")
+        .help(screenshotStatus ?? "Save to Desktop and add to Files and Screenshots shelves")
+    }
+
+    @ViewBuilder
+    private var musicHeaderControls: some View {
+        if music.isConnected {
+            if !usesCondensedHeader, let track = music.nowPlaying {
+                Text(track.title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(1)
+                    .frame(maxWidth: panel.isDashboardOpen ? 72 : 104, alignment: .trailing)
+                    .help("\(track.title) · \(track.artist)")
+            }
+            if !usesCondensedHeader {
+                headerIconButton(title: "Previous track", symbol: "backward.end.fill", disabled: music.isBusy) {
+                    music.previousTrack()
+                }
+            }
+            headerIconButton(
+                title: music.nowPlaying?.isPlaying == true ? "Pause" : "Play",
+                symbol: music.nowPlaying?.isPlaying == true ? "pause.fill" : "play.fill",
+                disabled: music.isBusy
+            ) {
+                music.togglePlayback()
+            }
+            if !usesCondensedHeader {
+                headerIconButton(title: "Next track", symbol: "forward.end.fill", disabled: music.isBusy) {
+                    music.nextTrack()
+                }
+            }
+        } else {
+            Button {
+                page = .media
+                if !panel.isDashboardOpen {
+                    panel.toggleDashboard()
+                }
+            } label: {
+                Group {
+                    if usesCondensedHeader {
                         Image(systemName: "music.note")
-                            .frame(width: 16, height: 16)
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 26, height: 26)
                     } else {
-                        Label("Music", systemImage: "music.note")
-                            .font(.caption.weight(.medium))
+                        Label("Media", systemImage: "music.note")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
                     }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(Color(hex: preset.accentHex))
-                .accessibilityLabel("Music")
-                .help("Open Music controls")
+                .foregroundStyle(Color.black.opacity(0.86))
+                .background(Color(hex: preset.accentHex), in: Capsule())
+                .contentShape(Capsule())
             }
-
-            Button(action: panel.toggleDashboard) {
-                Image(systemName: panel.isDashboardOpen ? "chevron.up" : "chevron.down")
-                    .font(.caption.weight(.bold))
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.white.opacity(0.75))
-            .help(panel.isDashboardOpen ? "Close controls" : "Open controls")
-            .accessibilityLabel(panel.isDashboardOpen ? "Close notch controls" : "Open notch controls")
-
-            Button {
-                clipboardText = nil
-                onHide()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.white.opacity(0.65))
-            .help("Hide floating island")
-            .accessibilityLabel("Hide floating island")
+            .buttonStyle(IslandPressButtonStyle())
+            .accessibilityLabel("Media controls")
+            .help("Open Media controls")
         }
-        .padding(.horizontal, 9)
-        .frame(height: max(42, panel.surfaceHeight - 16), alignment: .center)
+    }
+
+    private func headerIconButton(
+        title: String,
+        symbol: String,
+        isActive: Bool = false,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 26, height: 26)
+                .foregroundStyle(isActive ? Color.black.opacity(0.86) : Color.white.opacity(0.88))
+                .background(
+                    isActive ? Color(hex: preset.accentHex) : Color.white.opacity(0.085),
+                    in: Circle()
+                )
+                .contentShape(Circle())
+                .opacity(disabled ? 0.5 : 1)
+        }
+        .buttonStyle(IslandPressButtonStyle())
+        .disabled(disabled)
+        .accessibilityLabel(title)
+        .help(title)
     }
 
     private var pageSelector: some View {
@@ -422,6 +546,24 @@ struct IslandSurfaceView: View {
 
     private var musicPlayerCard: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if music.availableSources.count > 1 {
+                Picker(
+                    "Player",
+                    selection: Binding(
+                        get: { music.source },
+                        set: { music.selectSource($0) }
+                    )
+                ) {
+                    ForEach(music.availableSources) { source in
+                        Text(source.title).tag(source)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(music.isBusy)
+                .accessibilityLabel("Media player")
+            }
+
             HStack(spacing: 12) {
                 Image(systemName: "music.note")
                     .font(.title2)
@@ -430,20 +572,24 @@ struct IslandSurfaceView: View {
                     .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(music.nowPlaying?.title ?? "Music Player")
+                    Text(music.nowPlaying?.title ?? "\(music.source.title) Player")
                         .font(.headline)
                         .lineLimit(1)
                     Text(music.nowPlaying.map { "\($0.artist) · \($0.album)" } ?? music.status)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(stacksMediaCardActions ? 3 : 2)
                 }
-                Spacer()
-                Button(music.isConnected ? "Refresh" : "Connect", systemImage: music.isConnected ? "arrow.clockwise" : "link") {
-                    music.isConnected ? music.refresh() : music.connect()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if !stacksMediaCardActions {
+                    musicConnectButton
                 }
-                .buttonStyle(.bordered)
-                .disabled(music.isBusy)
+            }
+
+            if stacksMediaCardActions {
+                musicConnectButton
+                    .frame(maxWidth: .infinity)
             }
 
             if let track = music.nowPlaying {
@@ -476,14 +622,35 @@ struct IslandSurfaceView: View {
                 }
                 .buttonStyle(.plain)
                 .labelStyle(.iconOnly)
+            } else if music.isConnected {
+                Text("No track selected. Playback updates automatically.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             } else {
-                Text("Connect only to the Music app. macOS may ask permission to send Music playback commands.")
+                Text(music.availableSources.count > 1
+                     ? "XNotch detects a running player automatically. Connect if playback isn't detected; macOS may ask permission to send commands."
+                     : "XNotch detects \(music.source.title) automatically. Connect if playback isn't detected; macOS may ask permission to send commands.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
         .padding(14)
         .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var stacksMediaCardActions: Bool {
+        panel.panelContentWidth < 340
+    }
+
+    @ViewBuilder
+    private var musicConnectButton: some View {
+        if !music.isConnected {
+            Button("Connect", systemImage: "link") {
+                music.connect()
+            }
+            .buttonStyle(.bordered)
+            .disabled(music.isBusy)
+        }
     }
 
     private var weatherPage: some View {
@@ -507,18 +674,14 @@ struct IslandSurfaceView: View {
                 .disabled(weather.isLoading || localOnly)
             }
 
-            HStack(spacing: 10) {
-                Button(location.isRequesting ? "Finding location…" : "Use approximate location", systemImage: "location") {
-                    location.requestApproximateLocation()
-                }
-                .buttonStyle(.bordered)
-                .disabled(location.isRequesting)
-                Text(location.status)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+            VStack(alignment: .leading, spacing: 6) {
+                locationButton
+                locationStatusText
             }
 
+            Toggle("Auto-update every 20 minutes", isOn: $weather.autoRefreshEnabled)
+                .font(.caption)
+                .disabled(!weatherEnabled)
             Toggle("Local-only mode (blocks weather requests)", isOn: $localOnly)
                 .font(.caption)
             if let error = weather.errorMessage {
@@ -529,35 +692,7 @@ struct IslandSurfaceView: View {
             }
 
             if let current = weather.cache?.weather {
-                HStack(spacing: 14) {
-                    Image(systemName: weatherSymbol(for: current.conditionCode))
-                        .symbolRenderingMode(.hierarchical)
-                        .font(.system(size: 42))
-                        .foregroundStyle(Color(hex: preset.accentHex))
-                        .frame(width: 62, height: 62)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(current.temperatureCelsius, specifier: "%.0f")°")
-                            .font(.system(size: 42, weight: .medium, design: .rounded).monospacedDigit())
-                        Text(current.condition)
-                            .font(.callout.weight(.medium))
-                    }
-                    Spacer()
-                    VStack(alignment: .trailing, spacing: 4) {
-                        if let apparent = current.apparentTemperatureCelsius {
-                            Text("Feels like \(apparent, specifier: "%.0f")°")
-                        }
-                        if let high = current.dailyForecast?.first?.highCelsius,
-                           let low = current.dailyForecast?.first?.lowCelsius {
-                            Text("H:\(high, specifier: "%.0f")°  L:\(low, specifier: "%.0f")°")
-                        }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
-
+                currentWeatherCard(current)
                 weatherMetricGrid(current)
                 forecastStrip(current.dailyForecast ?? [])
             } else {
@@ -565,13 +700,13 @@ struct IslandSurfaceView: View {
                     localOnly ? "Weather is paused" : "No weather loaded",
                     systemImage: "cloud.sun",
                     description: Text(localOnly
-                        ? "Turn off Local-only mode, then refresh to fetch weather."
-                        : "Enable weather and press Refresh. Requests are made only when you ask.")
+                        ? "Turn off Local-only mode, enable weather, then Refresh or wait for the automatic update."
+                        : "Enable weather and press Refresh, or wait for the next automatic update.")
                 )
                 .frame(maxWidth: .infinity, minHeight: 140)
             }
 
-            Text("Weather and air-quality data are requested from Open-Meteo only after Refresh. AQI may be unavailable in some regions.")
+            Text("Weather updates automatically every 20 minutes while enabled and Local-only mode is off. Use Refresh anytime. AQI may be unavailable in some regions.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -579,8 +714,92 @@ struct IslandSurfaceView: View {
         .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
     }
 
+    private var locationButton: some View {
+        Button(location.isRequesting ? "Finding location…" : "Use approximate location", systemImage: "location") {
+            location.requestApproximateLocation()
+        }
+        .buttonStyle(.bordered)
+        .disabled(location.isRequesting)
+    }
+
+    private var locationStatusText: some View {
+        Text(location.status)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+    }
+
+    @ViewBuilder
+    private func currentWeatherCard(_ current: CurrentWeather) -> some View {
+        if panel.panelContentWidth < 340 {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    weatherConditionIcon(current.conditionCode)
+                    weatherTemperature(current)
+                    Spacer(minLength: 0)
+                }
+                weatherTemperatureDetails(current, alignment: .leading)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+        } else {
+            HStack(spacing: 14) {
+                weatherConditionIcon(current.conditionCode)
+                weatherTemperature(current)
+                Spacer()
+                weatherTemperatureDetails(current, alignment: .trailing)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    private func weatherConditionIcon(_ code: Int) -> some View {
+        Image(systemName: weatherSymbol(for: code))
+            .symbolRenderingMode(.hierarchical)
+            .font(.system(size: 42))
+            .foregroundStyle(Color(hex: preset.accentHex))
+            .frame(width: 62, height: 62)
+    }
+
+    private func weatherTemperature(_ current: CurrentWeather) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("\(current.temperatureCelsius, specifier: "%.0f")°")
+                .font(.system(size: 42, weight: .medium, design: .rounded).monospacedDigit())
+            Text(current.condition)
+                .font(.callout.weight(.medium))
+        }
+    }
+
+    @ViewBuilder
+    private func weatherTemperatureDetails(
+        _ current: CurrentWeather,
+        alignment: HorizontalAlignment
+    ) -> some View {
+        if current.apparentTemperatureCelsius != nil
+            || (current.dailyForecast?.first?.highCelsius != nil && current.dailyForecast?.first?.lowCelsius != nil) {
+            VStack(alignment: alignment, spacing: 4) {
+                if let apparent = current.apparentTemperatureCelsius {
+                    Text("Feels like \(apparent, specifier: "%.0f")°")
+                }
+                if let high = current.dailyForecast?.first?.highCelsius,
+                   let low = current.dailyForecast?.first?.lowCelsius {
+                    Text("H:\(high, specifier: "%.0f")°  L:\(low, specifier: "%.0f")°")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
     private func weatherMetricGrid(_ current: CurrentWeather) -> some View {
-        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 9) {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 84), spacing: 9)],
+            alignment: .leading,
+            spacing: 9
+        ) {
             weatherMetric("Wind", value: current.windSpeedKph.map { "\(Int($0.rounded())) km/h" } ?? "—", symbol: "wind")
             weatherMetric("Humidity", value: current.relativeHumidityPercent.map { "\($0)%" } ?? "—", symbol: "humidity")
             weatherMetric("Direction", value: current.windDirectionDegrees.map(compassDirection) ?? "—", symbol: "location.north")
@@ -658,22 +877,28 @@ struct IslandSurfaceView: View {
                 }
             }
 
-            HStack(spacing: 2) {
-                DurationWheelPicker("hr", selection: $timerHours, range: 0...24)
-                Text(":").font(.title2.monospacedDigit())
-                DurationWheelPicker("min", selection: $timerMinutes, range: 0...59)
-                Text(":").font(.title2.monospacedDigit())
-                DurationWheelPicker("sec", selection: $timerSeconds, range: 0...59)
-                Spacer(minLength: 4)
-                Button("Start") {
-                    timer.start(hours: timerHours, minutes: timerMinutes, seconds: timerSeconds)
+            if stacksTimerStartButton {
+                VStack(spacing: 10) {
+                    timerWheelRow
+                    startTimerButton
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(timer.isRunning || timerHours + timerMinutes + timerSeconds == 0)
+                .disabled(timer.isRunning)
+            } else {
+                HStack(alignment: .top, spacing: 2) {
+                    timerWheelRow
+                    Spacer(minLength: 4)
+                    startTimerButton
+                        .frame(height: 126)
+                }
+                .disabled(timer.isRunning)
             }
-            .disabled(timer.isRunning)
 
-            HStack(spacing: 8) {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 46), spacing: 8)],
+                alignment: .leading,
+                spacing: 8
+            ) {
                 ForEach([1, 5, 10, 25, 60], id: \.self) { minutes in
                     Button(minutes == 60 ? "1 hr" : "\(minutes)m") {
                         timer.start(minutes: minutes)
@@ -685,6 +910,34 @@ struct IslandSurfaceView: View {
         }
         .padding(14)
         .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var stacksTimerStartButton: Bool {
+        panel.panelContentWidth < 400
+    }
+
+    private var timerWheelWidth: CGFloat {
+        if panel.panelContentWidth < 320 { return 58 }
+        if panel.panelContentWidth < 400 { return 66 }
+        return 76
+    }
+
+    private var timerWheelRow: some View {
+        HStack(spacing: 2) {
+            DurationWheelPicker("hr", selection: $timerHours, range: 0...24, width: timerWheelWidth)
+            Text(":").font(.title2.monospacedDigit())
+            DurationWheelPicker("min", selection: $timerMinutes, range: 0...59, width: timerWheelWidth)
+            Text(":").font(.title2.monospacedDigit())
+            DurationWheelPicker("sec", selection: $timerSeconds, range: 0...59, width: timerWheelWidth)
+        }
+    }
+
+    private var startTimerButton: some View {
+        Button("Start") {
+            timer.start(hours: timerHours, minutes: timerMinutes, seconds: timerSeconds)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(timer.isRunning || timerHours + timerMinutes + timerSeconds == 0)
     }
 
     private var clipboardPage: some View {
@@ -922,6 +1175,79 @@ struct IslandSurfaceView: View {
         }
     }
 
+    private var notesPage: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Scratchpad", systemImage: "note.text")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Text("\(noteText.count) / \(notesCharacterLimit)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(noteText.count >= notesCharacterLimit ? Color.orange : Color.secondary)
+            }
+
+            ZStack(alignment: .topLeading) {
+                if noteText.isEmpty {
+                    Text("Type a thought… it saves on this Mac as you type.")
+                        .font(.callout)
+                        .foregroundStyle(.white.opacity(0.38))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 13)
+                        .allowsHitTesting(false)
+                }
+                TextEditor(text: $noteText)
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .scrollContentBackground(.hidden)
+                    .frame(height: 154)
+                    .padding(4)
+            }
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(.white.opacity(0.08), lineWidth: 1)
+            }
+            .onChange(of: noteText) { _, value in
+                if value.count > notesCharacterLimit {
+                    noteText = String(value.prefix(notesCharacterLimit))
+                }
+                noteCopyStatus = nil
+            }
+
+            HStack(spacing: 8) {
+                Button("Copy", systemImage: "doc.on.doc") {
+                    copyNote()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(hex: preset.accentHex))
+                .disabled(noteText.isEmpty)
+
+                Spacer()
+
+                Button("Clear", systemImage: "trash", role: .destructive) {
+                    noteText = ""
+                    noteCopyStatus = nil
+                }
+                .buttonStyle(.bordered)
+                .disabled(noteText.isEmpty)
+            }
+
+            Text(noteCopyStatus ?? "Saved locally in app preferences. Nothing leaves this Mac.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func copyNote() {
+        guard !noteText.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(noteText, forType: .string)
+        noteCopyStatus = "Copied note to the clipboard."
+    }
+
     private func readClipboard() {
         guard let value = NSPasteboard.general.string(forType: .string), !value.isEmpty else {
             clipboardText = "No plain-text clipboard content."
@@ -937,8 +1263,12 @@ struct IslandSurfaceView: View {
         isCapturingScreenshot = true
         screenshotAlertMessage = nil
         screenshotStatus = "Capturing the main display…"
+        panel.suspendHoverCollapse()
         Task { @MainActor in
-            defer { isCapturingScreenshot = false }
+            defer {
+                isCapturingScreenshot = false
+                panel.resumeHoverCollapse()
+            }
             var savedURL: URL?
             do {
                 let url = try await ScreenshotCaptureService.captureMainDisplayToDesktop()
@@ -966,15 +1296,17 @@ struct IslandSurfaceView: View {
     }
 
     private func addFiles() {
-        let panel = NSOpenPanel()
-        panel.title = "Add files to the XNotch shelf"
-        panel.prompt = "Add to Shelf"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.item]
-        guard panel.runModal() == .OK else { return }
-        shelf.add(urls: panel.urls)
+        let openPanel = NSOpenPanel()
+        openPanel.title = "Add files to the XNotch shelf"
+        openPanel.prompt = "Add to Shelf"
+        openPanel.canChooseFiles = true
+        openPanel.canChooseDirectories = false
+        openPanel.allowsMultipleSelection = true
+        openPanel.allowedContentTypes = [.item]
+        panel.suspendHoverCollapse()
+        defer { panel.resumeHoverCollapse() }
+        guard openPanel.runModal() == .OK else { return }
+        shelf.add(urls: openPanel.urls)
     }
 
     private func weatherSymbol(for code: Int) -> String {
@@ -1013,6 +1345,47 @@ struct IslandSurfaceView: View {
         return directions[index]
     }
 
+}
+
+private struct IslandSurfaceShape: InsettableShape {
+    let attachedToTopEdge: Bool
+    let topRadius: CGFloat
+    let bottomRadius: CGFloat
+    var insetAmount: CGFloat = 0
+
+    func path(in rect: CGRect) -> Path {
+        let insetRect = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        guard insetRect.width > 0, insetRect.height > 0 else { return Path() }
+        if attachedToTopEdge {
+            return UnevenRoundedRectangle(
+                topLeadingRadius: max(0, topRadius - insetAmount),
+                bottomLeadingRadius: max(0, bottomRadius - insetAmount),
+                bottomTrailingRadius: max(0, bottomRadius - insetAmount),
+                topTrailingRadius: max(0, topRadius - insetAmount),
+                style: .continuous
+            )
+            .path(in: insetRect)
+        }
+        return RoundedRectangle(
+            cornerRadius: max(0, bottomRadius - insetAmount),
+            style: .continuous
+        )
+        .path(in: insetRect)
+    }
+
+    func inset(by amount: CGFloat) -> IslandSurfaceShape {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+}
+
+private struct IslandPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+            .opacity(configuration.isPressed ? 0.72 : 1)
+    }
 }
 
 private extension Double {
@@ -1084,7 +1457,7 @@ private final class ApproximateWeatherLocation: NSObject, ObservableObject, @pre
         UserDefaults.standard.set(String(format: "%.2f", latitude), forKey: "weather.latitude")
         UserDefaults.standard.set(String(format: "%.2f", longitude), forKey: "weather.longitude")
         isRequesting = false
-        status = "Approximate coordinates saved locally. Press Refresh to request weather."
+        status = "Approximate coordinates saved locally. Press Refresh or let automatic updates run."
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
@@ -1096,74 +1469,6 @@ private final class ApproximateWeatherLocation: NSObject, ObservableObject, @pre
         isRequesting = true
         status = "Requesting one approximate location…"
         manager.requestLocation()
-    }
-}
-
-@MainActor
-private final class IslandWeatherStatus: ObservableObject {
-    @Published private(set) var cache: WeatherCache?
-    @Published var status = "Weather is off"
-    @Published private(set) var errorMessage: String?
-    @Published private(set) var isLoading = false
-
-    init() {
-        if let data = UserDefaults.standard.data(forKey: "weather.cache") {
-            do {
-                cache = try JSONDecoder().decode(WeatherCache.self, from: data)
-                status = "Cached weather"
-            } catch {
-                status = "Saved weather cache is unreadable"
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    func refresh() async {
-        let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: "weather.enabled") else {
-            status = "Enable weather first."
-            return
-        }
-        guard defaults.object(forKey: "privacy.localOnly") != nil,
-              !defaults.bool(forKey: "privacy.localOnly") else {
-            status = "Local-only mode blocks weather."
-            return
-        }
-        guard let latitude = Double(defaults.string(forKey: "weather.latitude") ?? ""),
-              let longitude = Double(defaults.string(forKey: "weather.longitude") ?? "") else {
-            status = "Enter coordinates in Weather settings."
-            return
-        }
-
-        let coordinates: WeatherCoordinates
-        do {
-            coordinates = try WeatherCoordinates(latitude: latitude, longitude: longitude)
-        } catch {
-            errorMessage = error.localizedDescription
-            return
-        }
-
-        isLoading = true
-        errorMessage = nil
-        status = "Requesting Open-Meteo…"
-        defaults.set(Date.now.timeIntervalSince1970, forKey: "privacy.weather.lastRequest")
-        defaults.set(status, forKey: "privacy.weather.status")
-        defer { isLoading = false }
-
-        do {
-            let client: any WeatherClient = OpenMeteoWeatherClient()
-            let weather = try await client.currentWeather(at: coordinates)
-            let cache = WeatherCache(weather: weather)
-            let data = try JSONEncoder().encode(cache)
-            defaults.set(data, forKey: "weather.cache")
-            self.cache = cache
-            status = "Updated from Open-Meteo"
-            defaults.set(status, forKey: "privacy.weather.status")
-        } catch {
-            status = "Weather request failed"
-            errorMessage = error.localizedDescription
-            defaults.set(status, forKey: "privacy.weather.status")
-        }
     }
 }
 

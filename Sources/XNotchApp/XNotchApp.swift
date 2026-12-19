@@ -12,6 +12,9 @@ struct XNotchApp: App {
     @StateObject private var eventKitController = EventKitController()
 
     init() {
+        // Start the shared weather scheduler at launch rather than waiting for
+        // a weather screen or the expanded island to create it.
+        _ = WeatherStore.shared
         _timer = StateObject(wrappedValue: CountdownTimerStore(onFinish: {
             if let sound = NSSound(named: NSSound.Name("Glass")) {
                 sound.play()

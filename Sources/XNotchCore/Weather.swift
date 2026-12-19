@@ -91,6 +91,49 @@ public struct WeatherCache: Codable, Equatable, Sendable {
     }
 }
 
+/// Pure scheduling rules for opt-in weather updates.
+///
+/// Both successful fetches and failed attempts count as activity, so a provider
+/// outage does not cause a request on every timer tick. Weather must be enabled,
+/// automatic refresh must be on, Local-only mode must be off, and coordinates
+/// must be valid before an automatic request is due.
+public struct WeatherAutoRefreshPolicy: Equatable, Sendable {
+    public static let defaultInterval: TimeInterval = 20 * 60
+
+    public let interval: TimeInterval
+
+    public init(interval: TimeInterval = WeatherAutoRefreshPolicy.defaultInterval) {
+        self.interval = interval.isFinite && interval > 0 ? interval : Self.defaultInterval
+    }
+
+    public func latestActivity(lastUpdated: Date?, lastAttempt: Date?) -> Date? {
+        [lastUpdated, lastAttempt].compactMap { $0 }.max()
+    }
+
+    public func nextRefresh(lastUpdated: Date?, lastAttempt: Date?) -> Date? {
+        latestActivity(lastUpdated: lastUpdated, lastAttempt: lastAttempt)?
+            .addingTimeInterval(interval)
+    }
+
+    public func isRefreshDue(
+        now: Date,
+        lastUpdated: Date?,
+        lastAttempt: Date?,
+        isEnabled: Bool,
+        isAutomaticEnabled: Bool,
+        isLocalOnly: Bool,
+        hasCoordinates: Bool
+    ) -> Bool {
+        guard isEnabled, isAutomaticEnabled, !isLocalOnly, hasCoordinates else {
+            return false
+        }
+        guard let latest = latestActivity(lastUpdated: lastUpdated, lastAttempt: lastAttempt) else {
+            return true
+        }
+        return now.timeIntervalSince(latest) >= interval
+    }
+}
+
 public protocol WeatherClient: Sendable {
     func currentWeather(at coordinates: WeatherCoordinates) async throws -> CurrentWeather
 }

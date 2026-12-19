@@ -3,48 +3,55 @@ import QuartzCore
 import SwiftUI
 import XNotchCore
 
+struct IslandDisplayOption: Identifiable, Equatable {
+    /// Persistent Core Graphics display UUID, or an empty string for automatic selection.
+    let id: String
+    let name: String
+    let detail: String
+    let hasPhysicalNotch: Bool
+}
+
 @MainActor
 final class IslandPanelController: NSObject, ObservableObject {
     @Published private(set) var isVisible = false
-    @Published private(set) var isExpanded = true
+    /// Hover mode is armed and the surface is hidden behind its top-edge trigger.
+    @Published private(set) var isCollapsed = false
     @Published private(set) var isDashboardOpen = false
     @Published private(set) var hasPendingDroppedFiles = false
     @Published private(set) var revealOnHover: Bool
     @Published private(set) var surfaceWidth: CGFloat
     @Published private(set) var surfaceHeight: CGFloat
+    @Published private(set) var displayOptions: [IslandDisplayOption] = []
+    @Published private(set) var selectedDisplayUUID: String
+    @Published private(set) var activeDisplayName = "No display"
+
     let clipboardHistory = ClipboardHistoryStore()
     let screenshotLibrary = ScreenshotLibraryStore()
 
-    var panelContentHeight: CGFloat {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return surfaceHeight }
-        return isDashboardOpen
-            ? min(max(surfaceHeight, 390), screen.visibleFrame.height - 24)
-            : surfaceHeight
-    }
-
-    var panelContentWidth: CGFloat {
-        if revealOnHover && !isExpanded {
-            return surfaceWidth
-        }
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return surfaceWidth }
-        let availableWidth = revealOnHover ? screen.frame.width : screen.visibleFrame.width - 24
-        return min(surfaceWidth, max(availableWidth, 1))
-    }
-
-    private var panel: FloatingIslandPanel?
+    private(set) var panel: FloatingIslandPanel?
     private var mirrorPreviewPanel: MirrorPreviewPanel?
-    private var collapseWorkItem: DispatchWorkItem?
+    private var cachedScreen: NSScreen?
+    private var cachedGeometry = NotchDisplayGeometry(frame: .zero, visibleFrame: .zero)
+    private var hoverTimer: Timer?
+    private var hoverCollapseWorkItem: DispatchWorkItem?
+    private var hoverCollapseSuspensions = 0
+    /// Becomes true once the pointer has visited the open island, so explicitly
+    /// opening it from the menu bar does not dismiss it before the user reaches it.
+    private var hoverHasEnteredPanel = false
     private var didApplyStartupSettings = false
 
     private let defaultWidth: CGFloat = 360
     private let defaultHeight: CGFloat = 78
-    private let triggerHeight: CGFloat = 16
+    private let displaySelectionKey = "surface.displayUUID"
 
     override init() {
-        revealOnHover = UserDefaults.standard.bool(forKey: "surface.revealOnHover")
+        let defaults = UserDefaults.standard
+        revealOnHover = defaults.bool(forKey: "surface.revealOnHover")
         surfaceWidth = Self.setting("surface.width", fallback: 360, range: 240...600)
         surfaceHeight = Self.setting("surface.height", fallback: 78, range: 48...160)
+        selectedDisplayUUID = defaults.string(forKey: displaySelectionKey) ?? ""
         super.init()
+        refreshDisplayEnvironment()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(displayParametersChanged),
@@ -57,6 +64,39 @@ final class IslandPanelController: NSObject, ObservableObject {
         NotificationCenter.default.removeObserver(self)
     }
 
+    // MARK: - Derived layout
+
+    var presentation: IslandPresentation {
+        guard isVisible, !isCollapsed else { return .collapsed }
+        return isDashboardOpen ? .dashboard : .compact
+    }
+
+    /// True when the island is on screen in either the compact or dashboard state.
+    var isExpanded: Bool {
+        isVisible && !isCollapsed
+    }
+
+    var currentLayout: IslandLayout {
+        NotchIslandGeometry.layout(
+            for: cachedGeometry,
+            presentation: presentation,
+            width: surfaceWidth,
+            compactHeight: surfaceHeight,
+            dashboardHeight: NotchIslandGeometry.dashboardHeight(for: cachedGeometry)
+        )
+    }
+
+    var panelContentWidth: CGFloat { currentLayout.panelFrame.width }
+    var panelContentHeight: CGFloat { currentLayout.panelFrame.height }
+    var attachedToTopEdge: Bool { currentLayout.attachedToTopEdge }
+    var topEdgeInset: CGFloat { currentLayout.topEdgeInset }
+    var notchWidth: CGFloat { currentLayout.notchWidth }
+    var wingWidth: CGFloat { currentLayout.wingWidth }
+    var usesWingChrome: Bool { currentLayout.usesWingChrome }
+    var hotZone: CGRect { currentLayout.hotZone }
+
+    // MARK: - Lifecycle
+
     func prepareForLaunch(
         timer: CountdownTimerStore,
         shelf: FileShelfStore,
@@ -65,9 +105,17 @@ final class IslandPanelController: NSObject, ObservableObject {
     ) {
         guard !didApplyStartupSettings else { return }
         didApplyStartupSettings = true
-        if revealOnHover {
-            show(timer: timer, shelf: shelf, camera: camera, eventKit: eventKit)
-        }
+        refreshSettings()
+        refreshDisplayEnvironment()
+        guard cachedScreen != nil else { return }
+
+        isVisible = true
+        isCollapsed = revealOnHover
+        isDashboardOpen = false
+        hoverHasEnteredPanel = false
+        ensurePanel(timer: timer, shelf: shelf, camera: camera, eventKit: eventKit)
+        applyLayout(animated: false, orderFront: true)
+        if revealOnHover { startHoverTracking() }
     }
 
     func toggle(
@@ -76,97 +124,211 @@ final class IslandPanelController: NSObject, ObservableObject {
         camera: CameraStudioController,
         eventKit: EventKitController
     ) {
-        isVisible ? hide() : show(timer: timer, shelf: shelf, camera: camera, eventKit: eventKit)
+        if revealOnHover, isVisible, isCollapsed {
+            showDashboard(timer: timer, shelf: shelf, camera: camera, eventKit: eventKit)
+        } else if isVisible {
+            hide()
+        } else {
+            showDashboard(timer: timer, shelf: shelf, camera: camera, eventKit: eventKit)
+        }
     }
 
-    func show(
+    /// Shows the full dashboard even when hover mode is enabled.
+    func showDashboard(
         timer: CountdownTimerStore,
         shelf: FileShelfStore,
         camera: CameraStudioController,
         eventKit: EventKitController
     ) {
         refreshSettings()
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-
-        if let panel {
-            isDashboardOpen = true
-            isExpanded = !revealOnHover
-            reposition(panel, on: screen)
-            panel.orderFrontRegardless()
-            isVisible = true
-            return
-        }
-
-        isDashboardOpen = true
-        isExpanded = !revealOnHover
-        let frame = frame(for: screen)
-        let panel = FloatingIslandPanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.hidesOnDeactivate = false
-        panel.isMovableByWindowBackground = false
-        let hostingView = NSHostingView(
-            rootView: IslandPanelHostView(
-                controller: self,
-                timer: timer,
-                shelf: shelf,
-                camera: camera,
-                eventKit: eventKit,
-                clipboardHistory: clipboardHistory,
-                screenshotLibrary: screenshotLibrary,
-                onHide: { [weak self] in self?.hide() }
-            )
-        )
-        hostingView.frame = CGRect(origin: .zero, size: frame.size)
-        hostingView.autoresizingMask = [.width, .height]
-        panel.contentView = hostingView
-
-        self.panel = panel
-        panel.orderFrontRegardless()
+        refreshDisplayEnvironment()
+        guard cachedScreen != nil else { return }
+        let wasOnScreen = panel?.isVisible == true
+        cancelHoverCollapse()
         isVisible = true
+        ensurePanel(timer: timer, shelf: shelf, camera: camera, eventKit: eventKit)
+        hoverHasEnteredPanel = wasOnScreen && currentLayout.panelFrame
+            .insetBy(dx: -3, dy: -3)
+            .contains(NSEvent.mouseLocation)
+        transition(dashboardOpen: true, collapsed: false, animated: wasOnScreen)
+        // `transition` only resizes; bring the panel back after a previous hide().
+        panel?.orderFrontRegardless()
+        if revealOnHover { startHoverTracking() }
     }
 
     func hide() {
-        collapseWorkItem?.cancel()
+        cancelHoverCollapse()
+        stopHoverTracking()
+        hoverHasEnteredPanel = false
+        mirrorPreviewPanel?.orderOut(nil)
+        mirrorPreviewPanel = nil
         panel?.orderOut(nil)
-        closeMirrorPreview()
         hasPendingDroppedFiles = false
+        hoverCollapseSuspensions = 0
         isVisible = false
-        isExpanded = false
+        isCollapsed = false
         isDashboardOpen = false
     }
 
     func toggleDashboard() {
-        isDashboardOpen.toggle()
-        resizePanel(animated: true)
+        guard isVisible, !isCollapsed else { return }
+        transition(dashboardOpen: !isDashboardOpen, collapsed: false, animated: true)
     }
 
     func showFilesAfterDrop() {
+        guard isVisible, panel != nil else { return }
         hasPendingDroppedFiles = true
-        isDashboardOpen = true
-        isExpanded = true
-        collapseWorkItem?.cancel()
-        resizePanel(animated: true)
+        cancelHoverCollapse()
+        hoverHasEnteredPanel = true
+        transition(dashboardOpen: true, collapsed: false, animated: true)
+        panel?.orderFrontRegardless()
     }
 
     func consumeDroppedFilesRequest() {
         hasPendingDroppedFiles = false
     }
 
+    /// Keeps hover mode open while a modal picker, capture, or permission prompt is active.
+    func suspendHoverCollapse() {
+        hoverCollapseSuspensions += 1
+        cancelHoverCollapse()
+    }
+
+    func resumeHoverCollapse() {
+        hoverCollapseSuspensions = max(0, hoverCollapseSuspensions - 1)
+    }
+
+    func setRevealOnHover(
+        _ enabled: Bool,
+        timer: CountdownTimerStore,
+        shelf: FileShelfStore,
+        camera: CameraStudioController,
+        eventKit: EventKitController
+    ) {
+        guard enabled != revealOnHover else { return }
+        revealOnHover = enabled
+        UserDefaults.standard.set(enabled, forKey: "surface.revealOnHover")
+
+        if enabled {
+            if !isVisible {
+                refreshDisplayEnvironment()
+                guard cachedScreen != nil else { return }
+                isVisible = true
+                isCollapsed = true
+                isDashboardOpen = false
+                hoverHasEnteredPanel = false
+                ensurePanel(timer: timer, shelf: shelf, camera: camera, eventKit: eventKit)
+                applyLayout(animated: false, orderFront: true)
+            } else if !isDashboardOpen {
+                let pointerInside = currentLayout.panelFrame.insetBy(dx: -3, dy: -3)
+                    .contains(NSEvent.mouseLocation)
+                if !pointerInside {
+                    cancelHoverCollapse()
+                    transition(dashboardOpen: false, collapsed: true, animated: true)
+                    hoverHasEnteredPanel = false
+                } else {
+                    hoverHasEnteredPanel = true
+                }
+            } else {
+                hoverHasEnteredPanel = true
+            }
+            startHoverTracking()
+        } else {
+            cancelHoverCollapse()
+            stopHoverTracking()
+            hoverHasEnteredPanel = false
+            if isVisible && isCollapsed {
+                transition(dashboardOpen: false, collapsed: false, animated: true)
+            }
+        }
+    }
+
+    func updateSurfaceSize(width: Double, height: Double) {
+        surfaceWidth = min(max(CGFloat(width), 240), 600)
+        surfaceHeight = min(max(CGFloat(height), 48), 160)
+        UserDefaults.standard.set(Double(surfaceWidth), forKey: "surface.width")
+        UserDefaults.standard.set(Double(surfaceHeight), forKey: "surface.height")
+        if isVisible { applyLayout(animated: false) }
+    }
+
+    // MARK: - Displays
+
+    func selectDisplay(uuid: String) {
+        let availableIDs = Set(displayOptions.map(\.id))
+        let resolved = availableIDs.contains(uuid) ? uuid : ""
+        guard resolved != selectedDisplayUUID else { return }
+        selectedDisplayUUID = resolved
+        UserDefaults.standard.set(resolved, forKey: displaySelectionKey)
+        refreshDisplayEnvironment()
+        cancelHoverCollapse()
+        if isVisible {
+            applyLayout(animated: false)
+            hoverHasEnteredPanel = !isCollapsed
+        }
+    }
+
+    @objc private func displayParametersChanged() {
+        refreshDisplayEnvironment()
+        guard isVisible, panel != nil else { return }
+        cancelHoverCollapse()
+        applyLayout(animated: false)
+        hoverHasEnteredPanel = !isCollapsed
+    }
+
+    private func refreshDisplayEnvironment() {
+        let screens = NSScreen.screens
+        let options = screens.map { screen -> IslandDisplayOption in
+            let geometry = screen.xnotchGeometry
+            let detail: String
+            if let notch = geometry.notchRect {
+                detail = "Hardware notch · \(Int(notch.width.rounded())) × \(Int(notch.height.rounded())) pt"
+            } else {
+                detail = "\(Int(geometry.frame.width)) × \(Int(geometry.frame.height)) pt"
+            }
+            return IslandDisplayOption(
+                id: screen.xnotchDisplayUUID ?? screen.localizedName,
+                name: screen.localizedName,
+                detail: detail,
+                hasPhysicalNotch: geometry.hasPhysicalNotch
+            )
+        }
+        displayOptions = options
+
+        if !selectedDisplayUUID.isEmpty,
+           !options.contains(where: { $0.id == selectedDisplayUUID }) {
+            selectedDisplayUUID = ""
+            UserDefaults.standard.set("", forKey: displaySelectionKey)
+        }
+
+        let resolved = resolveScreen(in: screens)
+        cachedScreen = resolved
+        cachedGeometry = resolved?.xnotchGeometry ?? NotchDisplayGeometry(frame: .zero, visibleFrame: .zero)
+        activeDisplayName = resolved?.localizedName ?? "No display"
+    }
+
+    private func resolveScreen(in screens: [NSScreen]) -> NSScreen? {
+        if !selectedDisplayUUID.isEmpty,
+           let selected = screens.first(where: { $0.xnotchDisplayUUID == selectedDisplayUUID }) {
+            return selected
+        }
+        if let main = NSScreen.main, main.xnotchGeometry.hasPhysicalNotch {
+            return main
+        }
+        if let notched = screens.first(where: { $0.xnotchGeometry.hasPhysicalNotch }) {
+            return notched
+        }
+        return NSScreen.main ?? screens.first
+    }
+
+    // MARK: - Mirror preview
+
     func openMirrorPreview(camera: CameraStudioController) {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         if let mirrorPreviewPanel {
             mirrorPreviewPanel.orderFrontRegardless()
+            cancelHoverCollapse()
             return
         }
+        guard let screen = cachedScreen ?? NSScreen.main ?? NSScreen.screens.first else { return }
 
         let previewWidth = max(1, min(720, screen.visibleFrame.width - 48))
         let previewHeight = max(1, min(540, screen.visibleFrame.height - 48))
@@ -202,129 +364,191 @@ final class IslandPanelController: NSObject, ObservableObject {
             )
         )
         mirrorPreviewPanel = previewPanel
+        cancelHoverCollapse()
         previewPanel.orderFrontRegardless()
     }
 
     func closeMirrorPreview() {
-        guard mirrorPreviewPanel != nil else { return }
         mirrorPreviewPanel?.orderOut(nil)
         mirrorPreviewPanel = nil
-        if revealOnHover, isVisible, let panel,
-           !panel.frame.contains(NSEvent.mouseLocation) {
-            pointerHoverChanged(false)
+        // The hover timer schedules the collapse once the pointer is outside the island.
+    }
+
+    // MARK: - Hover engine
+
+    private func startHoverTracking() {
+        guard hoverTimer == nil else { return }
+        let timer = Timer(
+            timeInterval: 1.0 / 30.0,
+            target: self,
+            selector: #selector(hoverTick),
+            userInfo: nil,
+            repeats: true
+        )
+        hoverTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func stopHoverTracking() {
+        hoverTimer?.invalidate()
+        hoverTimer = nil
+        cancelHoverCollapse()
+    }
+
+    @objc private func hoverTick() {
+        guard revealOnHover, isVisible else { return }
+        if hoverCollapseSuspensions > 0
+            || NSApp.modalWindow != nil
+            || mirrorPreviewPanel != nil
+            || isEditingText
+            || NSEvent.pressedMouseButtons != 0 {
+            cancelHoverCollapse()
+            return
+        }
+
+        let pointer = NSEvent.mouseLocation
+        switch presentation {
+        case .collapsed:
+            if currentLayout.hotZone.contains(pointer) {
+                cancelHoverCollapse()
+                hoverHasEnteredPanel = true
+                transition(dashboardOpen: true, collapsed: false, animated: true)
+            }
+        case .compact, .dashboard:
+            let toleranceFrame = currentLayout.panelFrame.insetBy(dx: -3, dy: -3)
+            if toleranceFrame.contains(pointer) {
+                hoverHasEnteredPanel = true
+                cancelHoverCollapse()
+            } else if hoverHasEnteredPanel {
+                scheduleHoverCollapseIfNeeded()
+            }
         }
     }
 
-    func setRevealOnHover(
-        _ enabled: Bool,
+    private func scheduleHoverCollapseIfNeeded() {
+        guard hoverCollapseWorkItem == nil else { return }
+        let delay = Self.setting("surface.hoverDismissDelay", fallback: 3, range: 1...10)
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.hoverCollapseWorkItem = nil
+            self.collapseAfterHoverLeave()
+        }
+        hoverCollapseWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private var isEditingText: Bool {
+        guard let panel, panel.isKeyWindow else { return false }
+        return panel.firstResponder is NSTextView
+    }
+
+    private func collapseAfterHoverLeave() {
+        guard revealOnHover, isVisible, !isCollapsed, let panel else { return }
+        guard hoverCollapseSuspensions == 0,
+              NSApp.modalWindow == nil,
+              mirrorPreviewPanel == nil,
+              !isEditingText,
+              NSEvent.pressedMouseButtons == 0 else { return }
+        let toleranceFrame = currentLayout.panelFrame.insetBy(dx: -3, dy: -3)
+        guard !toleranceFrame.contains(NSEvent.mouseLocation) else { return }
+        hoverHasEnteredPanel = false
+        transition(dashboardOpen: false, collapsed: true, animated: true)
+        panel.orderFrontRegardless()
+    }
+
+    private func cancelHoverCollapse() {
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+    }
+
+    // MARK: - Panel plumbing
+
+    private func ensurePanel(
         timer: CountdownTimerStore,
         shelf: FileShelfStore,
         camera: CameraStudioController,
         eventKit: EventKitController
     ) {
-        revealOnHover = enabled
-        UserDefaults.standard.set(enabled, forKey: "surface.revealOnHover")
-        if enabled {
-            show(timer: timer, shelf: shelf, camera: camera, eventKit: eventKit)
-        } else if isVisible {
-            collapseWorkItem?.cancel()
-            isDashboardOpen = false
-            isExpanded = true
-            resizePanel(animated: false)
+        guard panel == nil else { return }
+        let frame = currentLayout.panelFrame
+        let panel = FloatingIslandPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = false
+        panel.isExcludedFromWindowsMenu = true
+        panel.animationBehavior = .none
+        let hostingView = NSHostingView(
+            rootView: IslandPanelHostView(
+                controller: self,
+                timer: timer,
+                shelf: shelf,
+                camera: camera,
+                eventKit: eventKit,
+                clipboardHistory: clipboardHistory,
+                screenshotLibrary: screenshotLibrary,
+                onHide: { [weak self] in self?.hide() }
+            )
+        )
+        hostingView.frame = CGRect(origin: .zero, size: frame.size)
+        hostingView.autoresizingMask = [.width, .height]
+        panel.contentView = hostingView
+        self.panel = panel
+    }
+
+    private func transition(dashboardOpen: Bool, collapsed: Bool, animated: Bool) {
+        let reducedMotion = UserDefaults.standard.bool(forKey: "surface.reducedMotion")
+        let changes = {
+            self.isDashboardOpen = dashboardOpen
+            self.isCollapsed = collapsed
         }
-    }
-
-    func updateSurfaceSize(width: Double, height: Double) {
-        surfaceWidth = min(max(CGFloat(width), 240), 600)
-        surfaceHeight = min(max(CGFloat(height), 48), 160)
-        UserDefaults.standard.set(Double(surfaceWidth), forKey: "surface.width")
-        UserDefaults.standard.set(Double(surfaceHeight), forKey: "surface.height")
-        if isVisible { resizePanel(animated: false) }
-    }
-
-    func pointerHoverChanged(_ isHovering: Bool) {
-        guard revealOnHover, isVisible else { return }
-        collapseWorkItem?.cancel()
-        if isHovering {
-            isDashboardOpen = true
-            if UserDefaults.standard.bool(forKey: "surface.reducedMotion") {
-                isExpanded = true
-            } else {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
-                    isExpanded = true
-                }
+        if animated && !reducedMotion {
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                changes()
             }
-            resizePanel(animated: true)
         } else {
-            let workItem = DispatchWorkItem { [weak self] in
-                guard let self, self.revealOnHover, self.isVisible else { return }
-                guard self.mirrorPreviewPanel == nil else { return }
-                self.isDashboardOpen = false
-                if UserDefaults.standard.bool(forKey: "surface.reducedMotion") {
-                    self.isExpanded = false
-                } else {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
-                        self.isExpanded = false
-                    }
-                }
-                self.resizePanel(animated: true)
-            }
-            collapseWorkItem = workItem
-            let delay = Self.setting("surface.hoverDismissDelay", fallback: 3, range: 1...10)
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+            changes()
         }
+        applyLayout(animated: animated)
     }
 
-    @objc private func displayParametersChanged() {
-        guard isVisible, let screen = NSScreen.main ?? NSScreen.screens.first, let panel else { return }
-        reposition(panel, on: screen)
+    private func applyLayout(animated: Bool, orderFront: Bool = false) {
+        guard let panel else { return }
+        let newFrame = currentLayout.panelFrame
+        let reducedMotion = UserDefaults.standard.bool(forKey: "surface.reducedMotion")
+        let shouldAnimate = animated && !reducedMotion
+
+        if orderFront && !panel.isVisible {
+            panel.setFrame(newFrame, display: false)
+            panel.orderFrontRegardless()
+            return
+        }
+        if orderFront { panel.orderFrontRegardless() }
+
+        guard shouldAnimate else {
+            panel.setFrame(newFrame, display: true)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.36
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.85, 0.26, 1.0)
+            panel.animator().setFrame(newFrame, display: true)
+        }
     }
 
     private func refreshSettings() {
         revealOnHover = UserDefaults.standard.bool(forKey: "surface.revealOnHover")
         surfaceWidth = Self.setting("surface.width", fallback: defaultWidth, range: 240...600)
         surfaceHeight = Self.setting("surface.height", fallback: defaultHeight, range: 48...160)
-    }
-
-    private func frame(for screen: NSScreen) -> CGRect {
-        if revealOnHover {
-            if isExpanded {
-                return FloatingSurfaceGeometry.topCenterFrame(
-                    in: screen.frame,
-                    width: surfaceWidth,
-                    height: panelContentHeight
-                )
-            }
-            return FloatingSurfaceGeometry.hoverTriggerFrame(
-                in: screen.frame,
-                width: surfaceWidth,
-                height: triggerHeight
-            )
-        }
-        return FloatingSurfaceGeometry.frame(
-            in: screen.visibleFrame,
-            width: surfaceWidth,
-            height: panelContentHeight
-        )
-    }
-
-    private func reposition(_ panel: NSPanel, on screen: NSScreen) {
-        panel.setFrame(frame(for: screen), display: false)
-    }
-
-    private func resizePanel(animated: Bool) {
-        guard let panel, let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        let newFrame = frame(for: screen)
-        let reducedMotion = UserDefaults.standard.bool(forKey: "surface.reducedMotion")
-        guard animated, !reducedMotion else {
-            panel.setFrame(newFrame, display: true)
-            return
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.38
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.8, 0.24, 1.0)
-            panel.animator().setFrame(newFrame, display: true)
-        }
+        selectedDisplayUUID = UserDefaults.standard.string(forKey: displaySelectionKey) ?? ""
     }
 
     private static func setting(
@@ -333,7 +557,9 @@ final class IslandPanelController: NSObject, ObservableObject {
         range: ClosedRange<CGFloat>
     ) -> CGFloat {
         guard UserDefaults.standard.object(forKey: key) != nil else { return fallback }
-        return min(max(CGFloat(UserDefaults.standard.double(forKey: key)), range.lowerBound), range.upperBound)
+        let value = CGFloat(UserDefaults.standard.double(forKey: key))
+        guard value.isFinite else { return fallback }
+        return min(max(value, range.lowerBound), range.upperBound)
     }
 }
 
@@ -347,24 +573,27 @@ private struct IslandPanelHostView: View {
     @ObservedObject var screenshotLibrary: ScreenshotLibraryStore
     let onHide: () -> Void
     @State private var isDropTargeted = false
+    /// Owned here rather than by `IslandSurfaceView` so hover collapse, which
+    /// swaps the surface out for the invisible trigger, keeps the media
+    /// connection alive when the notch reopens.
+    @StateObject private var music = MusicMediaController()
 
     var body: some View {
-        Group {
-            if controller.revealOnHover && !controller.isExpanded {
+        ZStack(alignment: .top) {
+            if controller.isCollapsed {
                 Color.clear
-                    .contentShape(Rectangle())
+                    .contentShape(RoundedRectangle(cornerRadius: 10))
                     .background(
-                        isDropTargeted ? Color.accentColor.opacity(0.18) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 8)
+                        isDropTargeted ? Color.accentColor.opacity(0.20) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10)
                     )
                     .overlay {
-                        RoundedRectangle(cornerRadius: 8)
+                        RoundedRectangle(cornerRadius: 10)
                             .strokeBorder(
                                 isDropTargeted ? Color.accentColor : Color.clear,
                                 style: StrokeStyle(lineWidth: 2, dash: [5, 3])
                             )
                     }
-                    .onHover { controller.pointerHoverChanged($0) }
                     .dropDestination(
                         for: URL.self,
                         action: { urls, _ in
@@ -386,27 +615,27 @@ private struct IslandPanelHostView: View {
                     eventKit: eventKit,
                     clipboardHistory: clipboardHistory,
                     screenshotLibrary: screenshotLibrary,
-                    onHide: onHide
+                    onHide: onHide,
+                    music: music
                 )
-                    .onHover { controller.pointerHoverChanged($0) }
-                    .transition(
-                        .asymmetric(
-                            insertion: .scale(scale: 0.82, anchor: .top).combined(with: .opacity),
-                            removal: .scale(scale: 0.82, anchor: .top).combined(with: .opacity)
-                        )
+                .transition(
+                    .asymmetric(
+                        insertion: .opacity.combined(with: .scale(scale: 0.92, anchor: .top)),
+                        removal: .opacity.combined(with: .scale(scale: 0.94, anchor: .top))
                     )
+                )
             }
         }
         .frame(
             width: controller.panelContentWidth,
-            height: controller.revealOnHover && !controller.isExpanded
-                ? 16
-                : controller.panelContentHeight
+            height: controller.panelContentHeight,
+            alignment: .top
         )
+        .environment(\.colorScheme, .dark)
     }
 }
 
-private final class FloatingIslandPanel: NSPanel {
+final class FloatingIslandPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -414,4 +643,26 @@ private final class FloatingIslandPanel: NSPanel {
 private final class MirrorPreviewPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+}
+
+private extension NSScreen {
+    var xnotchDisplayUUID: String? {
+        guard let number = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            return nil
+        }
+        let displayID = CGDirectDisplayID(number.uint32Value)
+        guard let unmanaged = CGDisplayCreateUUIDFromDisplayID(displayID) else { return nil }
+        let uuid = unmanaged.takeRetainedValue()
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    var xnotchGeometry: NotchDisplayGeometry {
+        NotchDisplayGeometry(
+            frame: frame,
+            visibleFrame: visibleFrame,
+            safeAreaTop: safeAreaInsets.top,
+            auxiliaryTopLeftArea: auxiliaryTopLeftArea,
+            auxiliaryTopRightArea: auxiliaryTopRightArea
+        )
+    }
 }

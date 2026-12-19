@@ -105,6 +105,7 @@ struct OverviewView: View {
     @AppStorage("surface.opacity") private var opacity = 0.96
     @AppStorage("privacy.localOnly") private var localOnly = true
     @AppStorage("weather.enabled") private var weatherEnabled = false
+    @AppStorage("weather.autoRefresh") private var weatherAutoRefresh = true
     @EnvironmentObject private var timer: CountdownTimerStore
     @EnvironmentObject private var fileShelf: FileShelfStore
     @EnvironmentObject private var islandController: IslandPanelController
@@ -138,7 +139,7 @@ struct OverviewView: View {
                     } label: {
                         Label(
                             islandButtonTitle,
-                            systemImage: islandController.isVisible ? "eye.slash" : "rectangle.topthird.inset.filled"
+                            systemImage: islandController.isExpanded ? "eye.slash" : "rectangle.topthird.inset.filled"
                         )
                     }
                     .buttonStyle(.borderedProminent)
@@ -195,7 +196,7 @@ struct OverviewView: View {
                     }
                 }
 
-                Label("Music, Mirror, screenshot capture, file drop, clipboard history, Weather, Timer, and Today are available directly from the notch. This overview and its shortcuts do not change the notch layout.", systemImage: "info.circle")
+                Label("Music, Mirror, screenshot capture, file drop, clipboard history, Weather, Timer, Notes, and Today are available directly from the notch. This overview and its shortcuts do not change the notch layout.", systemImage: "info.circle")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(14)
@@ -208,7 +209,8 @@ struct OverviewView: View {
 
     private var networkSummary: String {
         if localOnly { return "Local-only mode · network blocked" }
-        return weatherEnabled ? "Weather enabled · manual refresh only" : "Weather off · no requests"
+        guard weatherEnabled else { return "Weather off · no requests" }
+        return weatherAutoRefresh ? "Weather enabled · auto every 20 min" : "Weather enabled · manual refresh only"
     }
 
     private var screenshotCountSummary: String {
@@ -218,7 +220,8 @@ struct OverviewView: View {
 
     private var islandButtonTitle: String {
         if islandController.revealOnHover {
-            return islandController.isVisible ? "Hide hover-activated island" : "Show hover-activated island"
+            if !islandController.isVisible { return "Show hover-activated island" }
+            return islandController.isCollapsed ? "Open hover-activated island" : "Hide hover-activated island"
         }
         return islandController.isVisible ? "Hide floating island" : "Show floating island"
     }
@@ -233,6 +236,7 @@ private enum OverviewFeature: String, CaseIterable, Identifiable {
     case weather
     case timer
     case today
+    case notes
     case system
     case privacy
 
@@ -248,6 +252,7 @@ private enum OverviewFeature: String, CaseIterable, Identifiable {
         case .weather: "Weather"
         case .timer: "Timer"
         case .today: "Today"
+        case .notes: "Scratchpad"
         case .system: "System controls"
         case .privacy: "Privacy"
         }
@@ -255,14 +260,15 @@ private enum OverviewFeature: String, CaseIterable, Identifiable {
 
     var detail: String {
         switch self {
-        case .media: "Apple Music playback controls · on the notch"
+        case .media: "Apple Music & Spotify playback · on the notch"
         case .mirror: "On-device camera preview"
         case .screenshots: "Capture on demand · Desktop and local shelf"
         case .files: "Your added files · stored as local references"
         case .clipboard: "Optional local history · up to 10 copies"
-        case .weather: "Optional forecast · manual refresh"
+        case .weather: "Optional forecast · auto every 20 min"
         case .timer: "Local countdown · hours, minutes, seconds"
         case .today: "Date, Calendar, and read-only Reminders"
+        case .notes: "Local scratchpad · autosaves as you type"
         case .system: "Output volume, mute, and battery"
         case .privacy: "Network settings and permission status"
         }
@@ -278,6 +284,7 @@ private enum OverviewFeature: String, CaseIterable, Identifiable {
         case .weather: "cloud.sun"
         case .timer: "timer"
         case .today: "calendar"
+        case .notes: "note.text"
         case .system: "slider.horizontal.3"
         case .privacy: "hand.raised"
         }
@@ -285,7 +292,7 @@ private enum OverviewFeature: String, CaseIterable, Identifiable {
 
     var destination: AppSection? {
         switch self {
-        case .media, .clipboard: nil
+        case .media, .clipboard, .notes: nil
         case .mirror: .camera
         case .screenshots: .screenshots
         case .files: .fileShelf
@@ -415,7 +422,30 @@ struct AppearanceView: View {
             }
 
             Section("Floating island") {
-                Toggle("Reveal when pointer enters top-center", isOn: $revealOnHover)
+                Picker(
+                    "Display",
+                    selection: Binding(
+                        get: { islandController.selectedDisplayUUID },
+                        set: { islandController.selectDisplay(uuid: $0) }
+                    )
+                ) {
+                    Text("Automatic (prefer notched display)").tag("")
+                    ForEach(islandController.displayOptions) { option in
+                        Text(option.hasPhysicalNotch ? "\(option.name) · Notch" : option.name)
+                            .tag(option.id)
+                    }
+                }
+                LabeledContent("Active display", value: islandController.activeDisplayName)
+                Label(
+                    islandController.attachedToTopEdge
+                        ? "Wraps the hardware notch and stays attached to the top edge."
+                        : "No hardware notch here; the island floats just below the menu bar.",
+                    systemImage: islandController.attachedToTopEdge ? "rectangle.topthird.inset.filled" : "menubar.rectangle"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                Toggle("Reveal when pointer enters the notch", isOn: $revealOnHover)
                     .onChange(of: revealOnHover) { _, enabled in
                         islandController.setRevealOnHover(
                             enabled,
@@ -425,7 +455,9 @@ struct AppearanceView: View {
                             eventKit: eventKitController
                         )
                     }
-                Text("Keeps the island hidden behind a small, invisible hover target at the top-center of the main display. Turn this off to keep the island visible when shown.")
+                Text(islandController.attachedToTopEdge
+                     ? "Arms the island behind the hardware notch. Move the pointer onto the notch—or drop files there—to open it. Turn this off to keep the compact island visible."
+                     : "Arms the island behind a small top-center target. Move the pointer there—or drop files there—to open it. Turn this off to keep the compact island visible.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Slider(value: $hoverDismissDelay, in: 1...10, step: 1) {
@@ -462,6 +494,9 @@ struct AppearanceView: View {
                     islandController.updateSurfaceSize(width: surfaceWidth, height: height)
                 }
                 LabeledContent("Height", value: "\(Int(surfaceHeight)) pt")
+                Text("Compact height. On a notched display the island automatically grows just enough to wrap the housing and keep its header controls clear of it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Theme files") {
@@ -566,12 +601,14 @@ struct PrivacyView: View {
     @EnvironmentObject private var screenshotLibrary: ScreenshotLibraryStore
     @AppStorage("privacy.localOnly") private var localOnly = true
     @AppStorage("weather.enabled") private var weatherEnabled = false
+    @AppStorage("weather.autoRefresh") private var weatherAutoRefresh = true
     @AppStorage("privacy.weather.lastRequest") private var lastWeatherRequest = 0.0
     @AppStorage("privacy.weather.status") private var weatherStatus = "Never requested"
 
     private var weatherNetworkStatus: String {
         if localOnly { return "Blocked by local-only mode" }
-        return weatherEnabled ? "Enabled · manual refresh only" : "Disabled"
+        guard weatherEnabled else { return "Disabled" }
+        return weatherAutoRefresh ? "Enabled · auto every 20 min" : "Enabled · manual refresh only"
     }
 
     private var weatherActivity: String {
@@ -586,7 +623,7 @@ struct PrivacyView: View {
             Section {
                 Toggle("Local-only mode", isOn: $localOnly)
                     .font(.headline)
-                Text("Local-only mode blocks weather requests. Weather is otherwise disabled until you enable it and request a manual refresh.")
+                Text("Local-only mode blocks weather requests. Weather is otherwise disabled until you enable it. Once enabled, XNotch auto-updates every 20 minutes while it is open unless you turn off automatic updates; manual Refresh always remains available.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -594,7 +631,7 @@ struct PrivacyView: View {
             Section("Activity") {
                 PrivacyRow(title: "Network access", detail: weatherNetworkStatus, symbol: "network.slash")
                 PrivacyRow(title: "Analytics and telemetry", detail: "Not included", symbol: "chart.bar.xaxis")
-                PrivacyRow(title: "Music Automation", detail: "Music only · requested after Connect in Media", symbol: "music.note")
+                PrivacyRow(title: "Music Automation", detail: "Music & Spotify · auto-checks after Connect; Connect if not detected", symbol: "music.note")
                 PrivacyRow(title: "Camera", detail: cameraController.permissionDescription, symbol: "camera")
                 PrivacyRow(title: "Microphone", detail: "No access requested", symbol: "mic.slash")
                 PrivacyRow(
@@ -631,7 +668,7 @@ struct AboutView: View {
             Text("A privacy-first surface for macOS.")
                 .font(.title3)
                 .foregroundStyle(.secondary)
-            Text("Development build · 2.1.0")
+            Text("Development build · 3.0.0")
                 .font(.callout.monospaced())
                 .foregroundStyle(.tertiary)
             Spacer()
@@ -728,7 +765,8 @@ struct MenuBarView: View {
 
     private var islandButtonTitle: String {
         if islandController.revealOnHover {
-            return islandController.isVisible ? "Hide Hover-Activated Island" : "Show Hover-Activated Island"
+            if !islandController.isVisible { return "Show Hover-Activated Island" }
+            return islandController.isCollapsed ? "Open Hover-Activated Island" : "Hide Hover-Activated Island"
         }
         return islandController.isVisible ? "Hide Floating Island" : "Show Floating Island"
     }

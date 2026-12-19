@@ -98,12 +98,19 @@ struct DurationWheelPicker: View {
     let title: String
     @Binding var selection: Int
     let range: ClosedRange<Int>
+    let width: CGFloat
     @State private var centeredValue: Int?
 
-    init(_ title: String, selection: Binding<Int>, range: ClosedRange<Int>) {
+    init(
+        _ title: String,
+        selection: Binding<Int>,
+        range: ClosedRange<Int>,
+        width: CGFloat = 76
+    ) {
         self.title = title
         self._selection = selection
         self.range = range
+        self.width = width
         self._centeredValue = State(initialValue: selection.wrappedValue)
     }
 
@@ -131,7 +138,7 @@ struct DurationWheelPicker: View {
             .scrollPosition(id: $centeredValue, anchor: .center)
             .scrollTargetBehavior(.viewAligned)
             .scrollIndicators(.hidden)
-            .frame(width: 76, height: 126)
+            .frame(width: width, height: 126)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
             .overlay {
                 RoundedRectangle(cornerRadius: 9)
@@ -145,7 +152,10 @@ struct DurationWheelPicker: View {
             Text(title)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(width: width)
         }
+        .frame(width: width)
         .onChange(of: centeredValue) { _, value in
             if let value { selection = value }
         }
